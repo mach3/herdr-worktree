@@ -408,6 +408,245 @@ test_tracked_local_config_is_not_overwritten() {
   [[ -z $(git -C "$base/topic" status --short) ]]
 }
 
+# Creates a repository that ignores env files and the docker directory, with a
+# tracked .env.example and a tracked file in apps/web like a real monorepo.
+new_env_repo() {
+  local repo
+
+  repo=$(new_repo "$1")
+  mkdir -p "$repo/apps/web"
+  printf '.env*\n!.env.example\ndocker/\n' >"$repo/.gitignore"
+  printf 'EXAMPLE=committed\n' >"$repo/.env.example"
+  printf '{}\n' >"$repo/apps/web/package.json"
+  git -C "$repo" add -- .gitignore .env.example apps/web/package.json
+  git -C "$repo" commit -q -m add-env-layout
+  printf '%s\n' "$repo"
+}
+
+# Commits the named files, creating each with placeholder content.
+commit_files() {
+  local repo=$1
+  local file
+  shift
+
+  for file in "$@"; do
+    printf 'placeholder\n' >"$repo/$file"
+  done
+  git -C "$repo" add -- "$@"
+  git -C "$repo" commit -q -m add-files
+}
+
+test_env_files_are_copied() {
+  local repo
+  local base
+  local output
+
+  repo=$(new_env_repo env-copy)
+  base=$TEST_ROOT/env-copy/trees
+  output=$TEST_ROOT/env-copy/output
+  mkdir -p "$repo/docker"
+  printf 'ROOT=1\n' >"$repo/.env"
+  printf 'LOCAL=1\n' >"$repo/.env.local"
+  printf 'WEB=1\n' >"$repo/apps/web/.env.local"
+  printf 'DOCKER=1\n' >"$repo/docker/.env"
+  printf 'EXAMPLE=changed\n' >"$repo/.env.example"
+
+  run_worktree "$repo" "$output" /dev/null --base "$base" topic || return 1
+
+  [[ -f "$base/topic/.env" && ! -L "$base/topic/.env" ]] || return 1
+  cmp "$repo/.env" "$base/topic/.env" || return 1
+  cmp "$repo/.env.local" "$base/topic/.env.local" || return 1
+  cmp "$repo/apps/web/.env.local" "$base/topic/apps/web/.env.local" || return 1
+  assert_file_contains "$base/topic/.env.example" "EXAMPLE=committed" || return 1
+  [[ ! -e "$base/topic/docker" ]] || return 1
+  assert_file_contains "$output" "Copied local env: .env" || return 1
+  assert_file_contains "$output" "Copied local env: apps/web/.env.local"
+}
+
+test_env_symlink_is_linked_again() {
+  local repo
+  local base
+  local shared
+  local error_file
+  local link
+
+  repo=$(new_env_repo env-symlink)
+  base=$TEST_ROOT/env-symlink/trees
+  shared=$TEST_ROOT/env-symlink/shared
+  error_file=$TEST_ROOT/env-symlink/error
+  mkdir -p "$shared" "$repo/docker"
+  printf 'SHARED=1\n' >"$shared/app.env"
+  printf 'DOCKER=1\n' >"$repo/docker/app.env"
+  ln -s ../shared/app.env "$repo/.env"
+  ln -s ../../.env "$repo/apps/web/.env"
+  # Targets that the new worktree will not have: a file in the ignored docker/
+  # directory, and the caller's own directory reached from outside it.
+  ln -s docker/app.env "$repo/.env.docker"
+  ln -s ../../../repo/.env.docker "$repo/apps/web/.env.reentry"
+  ln -s missing.env "$repo/.env.broken"
+
+  run_worktree "$repo" /dev/null "$error_file" --base "$base" topic || return 1
+
+  # A link inside the repository keeps pointing at the new worktree's file.
+  [[ $(readlink "$base/topic/apps/web/.env") == "../../.env" ]] || return 1
+  # Every other link must still reach the same file as in the caller.
+  for link in .env apps/web/.env .env.docker apps/web/.env.reentry; do
+    [[ -L "$base/topic/$link" ]] || return 1
+    cmp "$repo/$link" "$base/topic/$link" || return 1
+  done
+  [[ ! -e "$base/topic/.env.broken" && ! -L "$base/topic/.env.broken" ]] || return 1
+  assert_file_contains "$error_file" ".env.broken"
+}
+
+test_env_not_ignored_in_new_worktree_is_skipped() {
+  local repo
+  local base
+  local error_file
+
+  repo=$(new_repo env-not-ignored)
+  base=$TEST_ROOT/env-not-ignored/trees
+  error_file=$TEST_ROOT/env-not-ignored/error
+  printf '.env\n' >"$repo/.gitignore"
+  git -C "$repo" add -- .gitignore
+  git -C "$repo" commit -q -m ignore-env
+  printf '.env.secret\n' >>"$repo/.gitignore"
+  printf 'SECRET=1\n' >"$repo/.env.secret"
+
+  run_worktree "$repo" /dev/null "$error_file" --base "$base" topic || return 1
+
+  [[ ! -e "$base/topic/.env.secret" ]] || return 1
+  assert_file_contains "$error_file" "warning:" || return 1
+  assert_file_contains "$error_file" ".env.secret"
+}
+
+test_env_under_symlinked_directory_is_skipped() {
+  local repo
+  local base
+  local outside
+  local error_file
+  local index
+  local link_blob
+  local tree
+  local commit
+
+  repo=$(new_env_repo env-linked-dir)
+  base=$TEST_ROOT/env-linked-dir/trees
+  outside=$TEST_ROOT/env-linked-dir/outside
+  error_file=$TEST_ROOT/env-linked-dir/error
+  index=$TEST_ROOT/env-linked-dir/index
+  mkdir -p "$outside"
+  printf 'WEB=1\n' >"$repo/apps/web/.env.local"
+
+  # Branch "linked" tracks apps/web as a symbolic link to a directory outside
+  # the worktree, while the calling worktree has a real apps/web directory.
+  link_blob=$(printf '%s' "$outside" | git -C "$repo" hash-object -w --stdin)
+  GIT_INDEX_FILE=$index git -C "$repo" read-tree HEAD
+  GIT_INDEX_FILE=$index git -C "$repo" update-index --force-remove apps/web/package.json
+  GIT_INDEX_FILE=$index git -C "$repo" update-index --add --cacheinfo "120000,$link_blob,apps/web"
+  tree=$(GIT_INDEX_FILE=$index git -C "$repo" write-tree)
+  commit=$(git -C "$repo" commit-tree -p HEAD -m link-web "$tree")
+  git -C "$repo" branch linked "$commit"
+
+  run_worktree "$repo" /dev/null "$error_file" --base "$base" linked || return 1
+
+  [[ -L "$base/linked/apps/web" ]] || return 1
+  [[ ! -e "$outside/.env.local" ]] || return 1
+  assert_file_contains "$error_file" "warning:" || return 1
+  assert_file_contains "$error_file" "apps/web/.env.local" || return 1
+  # Git's check-ignore also rejects a path beyond a symbolic link, so only the
+  # reason tells that the parent check, not the ignore check, skipped it.
+  assert_file_contains "$error_file" "apps/web is a symbolic link"
+}
+
+test_lockfiles_choose_frozen_install_commands() {
+  local name
+  local repo
+  local log
+  local lockfiles
+  local expected
+
+  while IFS='|' read -r name lockfiles expected; do
+    repo=$(new_repo "$name")
+    log=$TEST_ROOT/$name/herdr.log
+    # shellcheck disable=SC2086 # lockfiles is a space-separated list.
+    commit_files "$repo" $lockfiles
+    FAKE_HERDR_LOG=$log run_worktree "$repo" /dev/null /dev/null --base "$TEST_ROOT/$name/trees" topic || return 1
+    assert_file_contains "$log" "pane run test:p1 $expected" || return 1
+  done <<'EOF'
+lock-pnpm|pnpm-lock.yaml|pnpm install --frozen-lockfile
+lock-yarn-berry|yarn.lock .yarnrc.yml|yarn install --immutable
+lock-yarn-classic|yarn.lock|yarn install --frozen-lockfile
+lock-npm|package-lock.json|npm ci
+lock-bun|bun.lock bun.lockb|bun install --frozen-lockfile
+EOF
+}
+
+test_multiple_package_managers_skip_install() {
+  local repo
+  local log
+  local error_file
+
+  repo=$(new_repo lock-multiple)
+  log=$TEST_ROOT/lock-multiple/herdr.log
+  error_file=$TEST_ROOT/lock-multiple/error
+  commit_files "$repo" pnpm-lock.yaml package-lock.json
+
+  FAKE_HERDR_LOG=$log run_worktree "$repo" /dev/null "$error_file" --base "$TEST_ROOT/lock-multiple/trees" topic || return 1
+
+  ! assert_file_contains "$log" "pane run" || return 1
+  assert_file_contains "$error_file" "warning:" || return 1
+  assert_file_contains "$error_file" "pnpm-lock.yaml package-lock.json"
+}
+
+test_install_is_not_started_without_lockfile_or_with_no_install() {
+  local repo
+  local log
+  local output
+
+  repo=$(new_repo lock-none)
+  log=$TEST_ROOT/lock-none/herdr.log
+  output=$TEST_ROOT/lock-none/output
+  FAKE_HERDR_LOG=$log run_worktree "$repo" "$output" /dev/null --base "$TEST_ROOT/lock-none/trees" topic || return 1
+  assert_file_contains "$output" "No lockfile found" || return 1
+
+  repo=$(new_repo lock-no-install)
+  commit_files "$repo" pnpm-lock.yaml
+  FAKE_HERDR_LOG=$log run_worktree "$repo" /dev/null /dev/null --no-install --base "$TEST_ROOT/lock-no-install/trees" topic || return 1
+
+  ! assert_file_contains "$log" "pane run"
+}
+
+test_root_pane_is_found_when_path_has_brace() {
+  local repo
+  local log
+
+  repo=$(new_repo lock-brace)
+  log=$TEST_ROOT/lock-brace/herdr.log
+  commit_files "$repo" pnpm-lock.yaml
+
+  FAKE_HERDR_LOG=$log run_worktree "$repo" /dev/null /dev/null --base "$TEST_ROOT/lock-brace/tr}ees" topic || return 1
+
+  assert_file_contains "$log" "pane run test:p1 pnpm install --frozen-lockfile"
+}
+
+test_pane_run_failure_keeps_worktree() {
+  local repo
+  local base
+  local error_file
+
+  repo=$(new_repo pane-run-failure)
+  base=$TEST_ROOT/pane-run-failure/trees
+  error_file=$TEST_ROOT/pane-run-failure/error
+  commit_files "$repo" pnpm-lock.yaml
+
+  FAKE_HERDR_PANE_RUN_FAIL=1 run_worktree "$repo" /dev/null "$error_file" --base "$base" topic || return 1
+
+  [[ -d "$base/topic" ]] || return 1
+  git -C "$repo" show-ref --verify --quiet refs/heads/topic || return 1
+  assert_file_contains "$error_file" "warning:" || return 1
+  assert_file_contains "$error_file" "pnpm install --frozen-lockfile"
+}
+
 test_missing_base_fails_before_creation() {
   local repo
   local error_file
@@ -566,6 +805,8 @@ test_invalid_invocations() {
     if "$WORKTREE_COMMAND" --release topic >/dev/null 2>&1; then return 1; fi
     if "$WORKTREE_COMMAND" --release --base "$base" >/dev/null 2>&1; then return 1; fi
     if "$WORKTREE_COMMAND" --force topic >/dev/null 2>&1; then return 1; fi
+    "$WORKTREE_COMMAND" --release --no-install >/dev/null 2>&1
+    [[ $? == 2 ]] || return 1
     if "$WORKTREE_COMMAND" --unknown >/dev/null 2>&1; then return 1; fi
     if "$WORKTREE_COMMAND" -b >/dev/null 2>&1; then return 1; fi
     if "$WORKTREE_COMMAND" one two >/dev/null 2>&1; then return 1; fi
@@ -834,7 +1075,7 @@ test_release_outside_git_fails() {
   assert_file_contains "$error_file" "Not inside a Git worktree"
 }
 
-printf '1..36\n'
+printf '1..45\n'
 run_test "help describes the command" test_help
 run_test "-b creates a nested branch worktree and focused Herdr tab" test_short_base_creates_new_branch_and_tab
 run_test "PROJECT_WORKTREE_DIR supplies the base directory" test_environment_base
@@ -849,6 +1090,15 @@ run_test "a branch is not fast-forwarded when no default branch exists" test_bra
 run_test "origin/HEAD is used as the default branch" test_origin_head_is_used_as_default_branch
 run_test "local Claude, Codex, and Zed project settings are copied" test_local_configs_are_copied
 run_test "tracked local configuration is not overwritten" test_tracked_local_config_is_not_overwritten
+run_test "ignored env files are copied, including the root .env and subdirectories" test_env_files_are_copied
+run_test "a symbolic-link env file is linked again to the same target" test_env_symlink_is_linked_again
+run_test "an env file the new worktree does not ignore is skipped" test_env_not_ignored_in_new_worktree_is_skipped
+run_test "an env file under a symbolic-link directory is not written outside" test_env_under_symlinked_directory_is_skipped
+run_test "each lockfile sends its frozen install command to the root pane" test_lockfiles_choose_frozen_install_commands
+run_test "lockfiles of several package managers skip the install" test_multiple_package_managers_skip_install
+run_test "no install is sent without a lockfile or with --no-install" test_install_is_not_started_without_lockfile_or_with_no_install
+run_test "the root pane is found when the path contains a brace" test_root_pane_is_found_when_path_has_brace
+run_test "a failed pane run keeps the worktree and warns" test_pane_run_failure_keeps_worktree
 run_test "creation fails when no base directory is configured" test_missing_base_fails_before_creation
 run_test "creation fails outside Herdr before changing Git" test_creation_outside_herdr_fails
 run_test "Herdr failure rolls back a new branch and worktree" test_herdr_failure_rolls_back_new_branch

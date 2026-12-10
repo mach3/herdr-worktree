@@ -91,6 +91,40 @@ Codexでは、個人の既定設定は`~/.codex/config.toml`、プロジェク�
 
 コピーされた設定がGitでignoreされていない場合は警告します。ローカル設定には権限、コマンド、マシン固有パスなどが含まれる可能性があるため、公開リポジトリへ誤ってcommitしないよう、必要に応じて`.gitignore`または`.git/info/exclude`へ追加してください。
 
+### env ファイルのコピー
+
+呼び出し元worktreeでGitにignoreされている`.env`と`.env.*`も、新しいworktreeへコピーします。`apps/web/.env.local`のようなサブディレクトリのファイルも対象です。
+
+- `.env.example`のようにtrackedのファイルはコピーしません。新しいworktreeにはcommit済みの内容があります。
+- `docker/`のように丸ごとignoreされたディレクトリの中は探しません。`node_modules`などを走査してタブが開くまでの時間が延びるのを避けるためです。
+- symbolic linkのenvファイルは、同じファイルを指すsymbolic linkとして張り直します。`apps/web/.env -> ../../.env`のように、リポジトリの中にとどまり、新しいworktreeにもリンク先がある相対リンクはそのまま張るので、新しいworktreeの中の対応するファイルを指します。それ以外の相対リンク（`.env -> ../shared/app.env`のようにリポジトリの外を指すものや、コピーされない`docker/`の中を指すもの）は、呼び出し元のファイルを絶対パスで指すように張ります。リンク先が通常ファイルでないsymbolic linkは、警告してスキップします。
+- 新しいworktreeでignoreされないパスにはコピーせず、警告します。既存ブランチの`.gitignore`が呼び出し元と違う場合に、秘密情報が未追跡ファイルとして残り、誤ってcommitされるのを防ぐためです。
+- 新しいworktreeの中で、途中のディレクトリがsymbolic linkになっているパスにはコピーしません。worktreeの外へ書き込まないためです。
+
+### 依存のインストール
+
+新しいworktreeの直下にロックファイルがあれば、開いたタブで依存のインストールを始めます。ロックファイルを書き換えないコマンドを使うので、作った直後のworktreeがdirtyになりません。
+
+| ロックファイル | 実行するコマンド |
+|---|---|
+| `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
+| `yarn.lock`（`.yarnrc.yml`あり） | `yarn install --immutable` |
+| `yarn.lock`（`.yarnrc.yml`なし） | `yarn install --frozen-lockfile` |
+| `package-lock.json` | `npm ci` |
+| `bun.lock` / `bun.lockb` | `bun install --frozen-lockfile` |
+
+コマンドは新しいタブへ入力として送るだけです。`worktree`はインストールの完了を待たないので、タブが開くまでの時間は延びません。インストールが成功したかどうかは、新しいタブの出力で確認してください。
+
+- 複数のパッケージマネージャのロックファイルがあるときは、どれを使うべきか決められないため、警告してインストールしません。
+- 見るのはworktreeの直下だけです。サブディレクトリのロックファイルや、`package.json`の`packageManager`は見ません。
+- mise、direnv、nvmなどがプロジェクトのNodeを有効にする前にコマンドが走ることがあります。
+- コマンドはシェルの起動中に先行入力として届きます。シェルの起動時に入力を読む設定（oh-my-zshの更新確認など）があると、その入力が回答として使われ、インストールが正しく始まらないことがあります。
+- 既存ブランチを使う場合も含めて、`postinstall`などのlifecycle scriptが実行されます。レビュー前のブランチなど、コードを実行したくない場合は`--no-install`を付けてください。
+
+```bash
+worktree --no-install feature/login
+```
+
 ### worktree の解放
 
 削除したいlinked worktree内で実行します。サブディレクトリからでも構いません。
@@ -132,10 +166,11 @@ Options:
                    Defaults to PROJECT_WORKTREE_DIR.
   -r, --release    Remove the worktree containing the current directory.
   -f, --force      Remove it even when it has uncommitted changes.
+      --no-install Do not start dependency install in the new tab.
   -h, --help       Show this help.
 ```
 
-`--release` / `-r` に `NAME` は指定できません。`--base` / `-b` とreleaseの併用、および作成モードでの`--force` / `-f`はエラーになります。
+`--release` / `-r` に `NAME` は指定できません。`--base` / `-b` や`--no-install`とreleaseの併用、および作成モードでの`--force` / `-f`はエラーになります。
 
 ## テスト
 

@@ -31,6 +31,7 @@ Options:
                    Defaults to PROJECT_WORKTREE_DIR.
   -r, --release    Remove the worktree containing the current directory.
   -f, --force      Remove it even when it has uncommitted changes.
+      --no-install Do not start dependency install in the new tab.
   -h, --help       Show help.
 ```
 
@@ -45,6 +46,7 @@ worktree -r
 worktree --release
 worktree -r -f
 worktree --release --force
+worktree --no-install feature/login
 ```
 
 `worktree` は独立したローカルコマンドであり、`git worktree` サブコマンドとは別物である。この違いと、`bin/worktree` を `PATH` に追加する方法を README に明記する。
@@ -63,6 +65,7 @@ worktree --release --force
 - release モードで位置引数が指定された
 - release モードと `--base` / `-b` が併用された
 - 作成モードで `--force` / `-f` が指定された
+- release モードと `--no-install` が併用された
 - `--base` / `-b` の値が空、または欠落している
 - 未知のオプションが指定された
 
@@ -143,9 +146,11 @@ git worktree add "$target" "$name"
 6. オプションまたは環境変数からベースディレクトリを決定する。
 7. `NAME` と対象パスを検証する。
 8. ブランチの既存・新規を記録する。新規ならブランチを明示的に作成し、条件を満たす既存ブランチなら `HEAD` まで進めてから、`git worktree add` を実行する。進める場合は、ロールバックを有効にしてから参照を書き換える。
-9. 呼び出し元worktreeにある対応済みのローカルAIエージェント設定をコピーする。
-10. 現在の Herdr workspace に、対象パスを cwd とするタブを作成してフォーカスする。
-11. 作成された worktree パスと、ブランチをどう扱ったか（新規作成・既存のまま・`HEAD` まで進めた）を表示する。遅れている既存ブランチの警告は stderr に出す。
+9. 呼び出し元worktreeにある対応済みのローカルAIエージェント設定と、ignoreされたenvファイルをコピーする。
+10. `--no-install` でなければ、新しい worktree 直下のロックファイルから依存インストールのコマンドを決める。
+11. 現在の Herdr workspace に、対象パスを cwd とするタブを作成してフォーカスする。
+12. 作成された worktree パスと、ブランチをどう扱ったか（新規作成・既存のまま・`HEAD` まで進めた）を表示する。遅れている既存ブランチの警告は stderr に出す。
+13. 依存インストールのコマンドがあれば、新しいタブの root pane へ送る。
 
 Herdr タブの作成には、暗黙の UI フォーカスではなく呼び出し元の workspace ID を明示する。
 
@@ -157,7 +162,18 @@ herdr tab create \
   --focus
 ```
 
-タブ ID は後続処理で使わないため、Herdr の返却 JSON は解析しない。タブ作成コマンドの終了ステータスだけを確認し、標準出力の JSON は抑制する。このため `jq` には依存しない。
+タブ作成コマンドの成否は終了ステータスで判定する。標準出力の 1 行の JSON からは、依存インストールの送り先として root pane の ID だけを取り出す。`"root_pane":` より後ろで最初に現れる `"pane_id"` の値を Bash の正規表現で拾うため、`jq` には依存しない。ID が取り出せない場合は警告し、インストールを送らない。
+
+## 依存インストール
+
+新しい worktree 直下のロックファイルから、ロックファイルを書き換えないコマンドを決める。作った直後のworktreeがdirtyになり、release に `--force` が必要になるのを避けるためである。
+
+- `pnpm-lock.yaml`: `pnpm install --frozen-lockfile`
+- `yarn.lock`: `.yarnrc.yml` があれば `yarn install --immutable`、なければ `yarn install --frozen-lockfile`
+- `package-lock.json`: `npm ci`
+- `bun.lock` / `bun.lockb`: `bun install --frozen-lockfile`（2つは同じ種類として数える）
+
+複数種類のロックファイルがあれば、警告してインストールしない。コマンドはタブ作成前に決め、タブ作成直後に `herdr pane run` で root pane へ送る。Herdr は入力を受け付けるだけなので、完了も成否も待たない。タブが開くまでの時間を延ばさないための設計である。送信はロールバックを無効にした後に行い、失敗しても警告だけにする。
 
 ## ローカル設定のコピー
 
@@ -168,6 +184,15 @@ herdr tab create \
 - `.zed/settings.json`
 
 通常ファイルだけを対象とし、symbolic linkはコピーしない。コピー先にtrackedファイルなどがすでに存在する場合は上書きしない。コピー後のファイルがGitでignoreされていなければ、将来のcommitへの混入を防ぐため警告する。
+
+コピー先のパスの途中にsymbolic linkまたはディレクトリ以外の成分がある場合は、worktreeの外へ書き込まないよう警告してスキップする。
+
+続けて、呼び出し元worktreeで `git ls-files --others --ignored --exclude-standard --directory` を実行し、ファイル名が `.env` または `.env.*` のignoredファイルをコピーする。
+
+- `--directory` により、丸ごとignoreされたディレクトリ（`node_modules/` や `docker/` など）の中は走査しない。
+- 一覧は改行区切りで受け取り、パイプを使わず現在のシェルで読む。サブシェルで読むと `die` もロールバックの記録も効かなくなるためである。Gitがクォートしたパスは警告してスキップする。一覧の取得に失敗した場合は作成失敗としてロールバックする。
+- symbolic linkのenvファイルは、通常ファイルのコピーを終えてから張り直す。相対リンクは、文字列がworktreeのルートより上へ出ず、新しいworktreeにリンク先があるときだけ `readlink` の文字列のまま張る。それ以外は、新しい場所からでは別のファイルを指すか切れてしまうため、呼び出し元のファイルを指す絶対パスで張る。リンク先が通常ファイルでなければ警告してスキップする。
+- 新しいworktreeでignoreされないenvファイルはコピーせず、警告する。既存ブランチの `.gitignore` が呼び出し元と違うときに、秘密情報が未追跡ファイルとして残るのを防ぐためである。
 
 コピー途中またはHerdrタブ作成時に失敗した場合、コピーしたファイルを削除してからworktreeと新規ブランチをロールバックする。
 
@@ -241,6 +266,8 @@ Unix では、シェルが worktree を cwd として参照している状態で
 - `1`: Git、Herdr、ファイルシステムなどの実行時エラー
 - `2`: オプションまたは引数の使用法エラー
 
+依存インストールの送信は、worktree とタブが完成した後の付加的な処理なので、失敗しても警告だけを出して `0` で終了する。
+
 通常の結果は stdout、警告とエラーは stderr に出力する。今回追加した既存ブランチの警告は `warning:`、エラーは `error:` を前に付ける。
 
 作成成功時の例:
@@ -276,6 +303,7 @@ Press Control-D to close this tab, or run:
 - release で `NAME` を指定すると失敗する
 - release と `--base` / `-b` の併用が失敗する
 - 作成モードと`--force` / `-f`の併用が失敗する
+- release と `--no-install` の併用が失敗する
 - 不明なオプション、余分な位置引数、欠落した値が失敗する
 
 ### 作成
@@ -302,6 +330,16 @@ Press Control-D to close this tab, or run:
 - 呼び出し元のClaude・Codex・Zedのローカル設定を新しいworktreeへコピーする
 - コピー先に既存の設定がある場合は上書きしない
 - ローカル設定コピー後の失敗でもworktreeをロールバックする
+- 直下とサブディレクトリのignoredな `.env` / `.env.*` をコピーし、直下の `.env` も通常ファイルとして作る
+- trackedのenvファイルと、ignoreされたディレクトリの中のenvファイルはコピーしない
+- symbolic linkのenvファイルを同じリンク先で張り直す
+- 新しいworktreeでignoreされないenvファイルは警告してスキップする
+- コピー先の途中がsymbolic linkのとき、worktreeの外へ書き込まない
+- ロックファイルごとのfrozenなインストールコマンドを root pane へ送る
+- 複数種類のロックファイルがあれば送らずに警告する
+- ロックファイルがないとき、`--no-install` のときは送らない
+- パスに `}` を含んでも root pane の ID を取り出せる
+- `pane run` が失敗しても worktree を残し、警告して `0` で終了する
 
 ### release
 
