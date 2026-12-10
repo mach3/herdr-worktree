@@ -6,6 +6,7 @@ set -o pipefail
 PROGRAM_NAME=${0##*/}
 release_mode=0
 force_release=0
+install_dependencies=1
 base_dir=""
 base_was_set=0
 worktree_name=""
@@ -33,6 +34,7 @@ Options:
                    Defaults to PROJECT_WORKTREE_DIR.
   -r, --release    Remove the worktree containing the current directory.
   -f, --force      Remove it even when it has uncommitted changes.
+      --no-install Do not start dependency install in the new tab.
   -h, --help       Show this help.
 EOF
 }
@@ -144,7 +146,7 @@ rollback_create() {
       for copied_file in "${rollback_copied_files[@]}"; do
         if [[ -e "$copied_file" || -L "$copied_file" ]]; then
           if ! rm -f -- "$copied_file"; then
-            error "Rollback could not remove copied local config: $copied_file"
+            error "Rollback could not remove copied local file: $copied_file"
           fi
         fi
       done
@@ -182,45 +184,12 @@ rollback_create() {
   exit "$status"
 }
 
-copy_local_config_file() {
-  local source_root=$1
-  local target_root=$2
-  local relative_path=$3
-  local source=$source_root/$relative_path
-  local destination=$target_root/$relative_path
-  local destination_dir=$target_root/${relative_path%/*}
-
-  if [[ ! -e "$source" && ! -L "$source" ]]; then
-    return
-  fi
-  if [[ -L "$source" ]]; then
-    error "Skipping symbolic-link local config: $relative_path"
-    return
-  fi
-  if [[ ! -f "$source" ]]; then
-    error "Skipping non-regular local config: $relative_path"
-    return
-  fi
-  if [[ -e "$destination" || -L "$destination" ]]; then
-    return
-  fi
-
-  mkdir -p -- "$destination_dir" || die "Could not create local config directory: $destination_dir"
-
-  rollback_copied_files[rollback_copied_files_count]=$destination
-  rollback_copied_files_count=$((rollback_copied_files_count + 1))
-  cp -p "$source" "$destination" || die "Could not copy local config: $relative_path"
-
-  printf 'Copied local config: %s\n' "$relative_path"
-  if ! git -C "$target_root" check-ignore --quiet -- "$relative_path"; then
-    error "Copied local config is not ignored by Git: $relative_path"
-  fi
-}
-
-validate_target_components() {
-  local base=$1
+# Prints why writing RELATIVE under ROOT would leave ROOT through its parent
+# directories, or nothing when every existing parent is a real directory.
+unsafe_destination_parent() {
+  local root=$1
   local relative=$2
-  local current=$base
+  local current=$root
   local component
 
   while [[ "$relative" == */* ]]; do
@@ -228,14 +197,290 @@ validate_target_components() {
     current=$current/$component
 
     if [[ -L "$current" ]]; then
-      die "A target path component is a symbolic link: $current"
+      printf '%s is a symbolic link\n' "${current#"$root"/}"
+      return
     fi
     if [[ -e "$current" && ! -d "$current" ]]; then
-      die "A target path component is not a directory: $current"
+      printf '%s is not a directory\n' "${current#"$root"/}"
+      return
     fi
 
     relative=${relative#*/}
   done
+}
+
+# Succeeds when RELATIVE_PATH, followed by the relative LINK_TARGET of a link
+# stored there, never climbs above the worktree root. Only such a link text
+# means the same thing in another worktree.
+link_stays_inside() {
+  local rest=$2
+  local depth=0
+  local component
+
+  if [[ "$1" == */* ]]; then
+    rest=${1%/*}/$rest
+  fi
+  while [[ -n "$rest" ]]; do
+    component=${rest%%/*}
+    if [[ "$rest" == */* ]]; then
+      rest=${rest#*/}
+    else
+      rest=""
+    fi
+    case "$component" in
+      ""|.)
+        ;;
+      ..)
+        depth=$((depth - 1))
+        ((depth >= 0)) || return 1
+        ;;
+      *)
+        depth=$((depth + 1))
+        ;;
+    esac
+  done
+}
+
+# Prints the link text for the new worktree's copy of the env link SOURCE so
+# that it reaches the same file. A relative text is kept when it stays inside
+# the worktree and its target exists in the new worktree, so it points at the
+# new worktree's own file; otherwise the link points at the caller's file by an
+# absolute path.
+env_link_target() {
+  local source=$1
+  local relative_path=$2
+  local destination=$3
+  local link_target
+  local link_dir=.
+  local target_dir
+
+  link_target=$(readlink "$source") || return 1
+  if [[ "$link_target" == /* ]]; then
+    printf '%s\n' "$link_target"
+    return
+  fi
+  if link_stays_inside "$relative_path" "$link_target" && \
+    [[ -e "${destination%/*}/$link_target" ]]; then
+    printf '%s\n' "$link_target"
+    return
+  fi
+
+  if [[ "$link_target" == */* ]]; then
+    link_dir=${link_target%/*}
+  fi
+  # SOURCE resolves to a regular file (checked by the caller), so its
+  # directory exists.
+  target_dir=$(canonical_directory "${source%/*}/$link_dir") || return 1
+  printf '%s/%s\n' "$target_dir" "${link_target##*/}"
+}
+
+# Copies one local file from the calling worktree into the new one. KIND is
+# "config" for the fixed agent and editor settings, or "env" for env files:
+# an env file is linked again when it is a symbolic link, and is copied only
+# where the new worktree ignores it, so its secrets cannot be committed.
+copy_local_config_file() {
+  local source_root=$1
+  local target_root=$2
+  local relative_path=$3
+  local kind=$4
+  local source=$source_root/$relative_path
+  local destination=$target_root/$relative_path
+  local destination_dir=${destination%/*}
+  local label="local config"
+  local unsafe_reason
+  local link_target
+
+  if [[ "$kind" == env ]]; then
+    label="local env"
+  fi
+
+  if [[ ! -e "$source" && ! -L "$source" ]]; then
+    return
+  fi
+  if [[ -L "$source" ]]; then
+    if [[ "$kind" != env ]]; then
+      error "Skipping symbolic-link local config: $relative_path"
+      return
+    fi
+    if [[ ! -f "$source" ]]; then
+      warn "Skipping symbolic-link local env that does not lead to a regular file: $relative_path"
+      return
+    fi
+  elif [[ ! -f "$source" ]]; then
+    if [[ "$kind" == env ]]; then
+      warn "Skipping non-regular local env: $relative_path"
+    else
+      error "Skipping non-regular local config: $relative_path"
+    fi
+    return
+  fi
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    return
+  fi
+
+  unsafe_reason=$(unsafe_destination_parent "$target_root" "$relative_path")
+  if [[ -n "$unsafe_reason" ]]; then
+    warn "Skipping $label because $unsafe_reason in the new worktree: $relative_path"
+    return
+  fi
+  if [[ "$kind" == env ]] && ! git -C "$target_root" check-ignore --quiet -- "$relative_path"; then
+    warn "Skipping local env that the new worktree does not ignore: $relative_path"
+    return
+  fi
+
+  [[ -d "$destination_dir" ]] || mkdir -p -- "$destination_dir" || \
+    die "Could not create $label directory: $destination_dir"
+
+  rollback_copied_files[rollback_copied_files_count]=$destination
+  rollback_copied_files_count=$((rollback_copied_files_count + 1))
+  if [[ -L "$source" ]]; then
+    link_target=$(env_link_target "$source" "$relative_path" "$destination") || \
+      die "Could not read symbolic-link local env: $relative_path"
+    ln -s -- "$link_target" "$destination" || die "Could not link local env: $relative_path"
+  else
+    cp -p "$source" "$destination" || die "Could not copy $label: $relative_path"
+  fi
+
+  printf 'Copied %s: %s\n' "$label" "$relative_path"
+  if [[ "$kind" != env ]] && ! git -C "$target_root" check-ignore --quiet -- "$relative_path"; then
+    error "Copied local config is not ignored by Git: $relative_path"
+  fi
+}
+
+# Copies the ignored .env and .env.* files of the calling worktree. Ignored
+# directories are listed as one "dir/" entry and are not searched.
+copy_ignored_env_files() {
+  local source_root=$1
+  local target_root=$2
+  local listing
+  local path
+
+  # Read in this shell, not through a pipe, so that die() and the rollback
+  # record still work inside the loop.
+  listing=$(git -C "$source_root" -c core.quotePath=false ls-files --others --ignored --exclude-standard --directory) || \
+    die "Could not list ignored files to find env files."
+
+  # Regular files first, so that a relative env link can find its target in
+  # the new worktree when it is linked.
+  copy_listed_env_files "$source_root" "$target_root" "$listing" regular
+  copy_listed_env_files "$source_root" "$target_root" "$listing" link
+}
+
+# Copies the env files of LISTING that are symbolic links (PASS "link") or
+# that are not (PASS "regular").
+copy_listed_env_files() {
+  local source_root=$1
+  local target_root=$2
+  local listing=$3
+  local pass=$4
+  local path
+
+  while IFS= read -r path; do
+    case "$path" in
+      ""|*/)
+        continue
+        ;;
+      \"*)
+        if [[ "$pass" == regular ]]; then
+          warn "Skipping an ignored file whose name Git had to quote: $path"
+        fi
+        continue
+        ;;
+    esac
+    case "${path##*/}" in
+      .env|.env.*)
+        ;;
+      *)
+        continue
+        ;;
+    esac
+    if [[ -L "$source_root/$path" ]]; then
+      [[ "$pass" == link ]] || continue
+    else
+      [[ "$pass" == regular ]] || continue
+    fi
+    copy_local_config_file "$source_root" "$target_root" "$path" env
+  done <<< "$listing"
+}
+
+# Prints the command that installs dependencies from the lockfile at the root
+# of TARGET without rewriting it, or nothing when there is no lockfile. Returns
+# 1 after a warning when lockfiles of more than one package manager exist.
+dependency_install_command() {
+  local root=$1
+  local command=""
+  local found=""
+  local managers=0
+
+  if [[ -e "$root/pnpm-lock.yaml" ]]; then
+    managers=$((managers + 1))
+    found="$found pnpm-lock.yaml"
+    command="pnpm install --frozen-lockfile"
+  fi
+  if [[ -e "$root/yarn.lock" ]]; then
+    managers=$((managers + 1))
+    found="$found yarn.lock"
+    if [[ -e "$root/.yarnrc.yml" ]]; then
+      command="yarn install --immutable"
+    else
+      command="yarn install --frozen-lockfile"
+    fi
+  fi
+  if [[ -e "$root/package-lock.json" ]]; then
+    managers=$((managers + 1))
+    found="$found package-lock.json"
+    command="npm ci"
+  fi
+  if [[ -e "$root/bun.lock" || -e "$root/bun.lockb" ]]; then
+    managers=$((managers + 1))
+    [[ -e "$root/bun.lock" ]] && found="$found bun.lock"
+    [[ -e "$root/bun.lockb" ]] && found="$found bun.lockb"
+    command="bun install --frozen-lockfile"
+  fi
+
+  if ((managers > 1)); then
+    warn "Lockfiles of more than one package manager were found (${found# }); skipped dependency install."
+    return 1
+  fi
+  if [[ -n "$command" ]]; then
+    printf '%s\n' "$command"
+  fi
+}
+
+# Prints the root pane ID from the JSON that "herdr tab create" prints: the
+# first "pane_id" after "root_pane". Returns 1 when there is none.
+root_pane_id() {
+  local json=$1
+  local root_pattern='"root_pane"[[:space:]]*:(.*)'
+  local id_pattern='"pane_id"[[:space:]]*:[[:space:]]*"([^"]+)"'
+
+  [[ "$json" =~ $root_pattern ]] || return 1
+  [[ "${BASH_REMATCH[1]}" =~ $id_pattern ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Types COMMAND into the new tab's root pane. Herdr only queues the text, so
+# this neither waits for the install nor learns whether it succeeds.
+start_dependency_install() {
+  local tab_output=$1
+  local command=$2
+  local pane_id
+
+  if ! pane_id=$(root_pane_id "$tab_output"); then
+    warn "Could not find the new tab's pane in Herdr's response; run '$command' in the new tab."
+  elif herdr pane run "$pane_id" "$command" >/dev/null; then
+    printf 'Started dependency install in Herdr tab: %s\n' "$command"
+  else
+    warn "Could not start dependency install in the new tab; run '$command' there."
+  fi
+}
+
+validate_target_components() {
+  local base=$1
+  local reason
+
+  reason=$(unsafe_destination_parent "$base" "$2")
+  [[ -z "$reason" ]] || die "A target path component $base/$reason."
 }
 
 create_worktree() {
@@ -252,6 +497,8 @@ create_worktree() {
   local worktree_add_error=""
   local branch_summary=""
   local branch_warning=""
+  local install_command=""
+  local tab_output
 
   require_command git
   require_command herdr
@@ -337,15 +584,24 @@ create_worktree() {
     die "$worktree_add_error"
   fi
 
-  copy_local_config_file "$repo_root" "$target" ".claude/settings.local.json"
-  copy_local_config_file "$repo_root" "$target" ".codex/config.toml"
-  copy_local_config_file "$repo_root" "$target" ".zed/settings.json"
+  copy_local_config_file "$repo_root" "$target" ".claude/settings.local.json" config
+  copy_local_config_file "$repo_root" "$target" ".codex/config.toml" config
+  copy_local_config_file "$repo_root" "$target" ".zed/settings.json" config
+  copy_ignored_env_files "$repo_root" "$target"
 
-  if ! herdr tab create \
+  # Decided before the tab opens, so the command reaches the new pane as soon
+  # as possible after it appears.
+  if ((install_dependencies)); then
+    # A conflict has already been warned about; it must not also be reported
+    # as a missing lockfile.
+    install_command=$(dependency_install_command "$target") || install_dependencies=0
+  fi
+
+  if ! tab_output=$(herdr tab create \
     --workspace "$HERDR_WORKSPACE_ID" \
     --cwd "$target" \
     --label "$worktree_name" \
-    --focus >/dev/null; then
+    --focus); then
     die "Could not create the Herdr tab."
   fi
 
@@ -354,6 +610,11 @@ create_worktree() {
   printf 'Created worktree: %s\n' "$target"
   printf '%s\n' "$branch_summary"
   printf 'Opened Herdr tab for: %s\n' "$target"
+  if [[ -n "$install_command" ]]; then
+    start_dependency_install "$tab_output" "$install_command"
+  elif ((install_dependencies)); then
+    printf 'No lockfile found at worktree root; skipped dependency install.\n'
+  fi
   if [[ -n "$branch_warning" ]]; then
     warn "$branch_warning"
   fi
@@ -443,6 +704,10 @@ while (($# > 0)); do
       force_release=1
       shift
       ;;
+    --no-install)
+      install_dependencies=0
+      shift
+      ;;
     -b|--base)
       (($# >= 2)) || usage_error "$1 requires a directory argument."
       [[ -n "$2" ]] || usage_error "$1 requires a non-empty directory argument."
@@ -480,6 +745,7 @@ done
 if ((release_mode)); then
   ((base_was_set == 0)) || usage_error "--release cannot be combined with --base."
   [[ -z "$worktree_name" ]] || usage_error "--release does not accept NAME."
+  ((install_dependencies)) || usage_error "--no-install cannot be combined with --release."
   release_worktree
 else
   ((force_release == 0)) || usage_error "--force can only be used with --release."

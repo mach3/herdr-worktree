@@ -11,4 +11,34 @@ if [[ ${FAKE_HERDR_FAIL:-0} == 1 ]]; then
   exit 1
 fi
 
-printf '%s\n' '{"result":{"tab":{"tab_id":"test:t1"}}}'
+case "${1:-} ${2:-}" in
+  "tab create")
+    cwd=""
+    shift 2
+    while (($# > 0)); do
+      case "$1" in
+        --cwd)
+          cwd=$2
+          shift 2
+          ;;
+        *)
+          shift
+          ;;
+      esac
+    done
+    # Same shape as Herdr's one-line output: keys in alphabetical order, and a
+    # nested object in root_pane after pane_id.
+    printf '{"id":"cli:tab:create","result":{"root_pane":{"agent_status":"unknown","cwd":"%s","focused":true,"foreground_cwd":"%s","pane_id":"test:p1","revision":0,"scroll":{"max_offset_from_bottom":0,"offset_from_bottom":0,"viewport_rows":40},"tab_id":"test:t1","workspace_id":"w-test"},"tab":{"agent_status":"unknown","focused":true,"label":"topic","number":2,"pane_count":1,"tab_id":"test:t1","workspace_id":"w-test"}},"type":"tab_info"}\n' \
+      "$cwd" "$cwd"
+    ;;
+  "pane run")
+    if [[ ${FAKE_HERDR_PANE_RUN_FAIL:-0} == 1 ]]; then
+      printf '{"error":"simulated pane run failure"}\n' >&2
+      exit 1
+    fi
+    printf '%s\n' '{"id":"cli:pane:run","result":{"type":"ok"}}'
+    ;;
+  *)
+    printf '%s\n' '{"result":{}}'
+    ;;
+esac
